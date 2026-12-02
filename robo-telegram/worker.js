@@ -1,20 +1,20 @@
 // Robô do Telegram → Notion da Lívia (Cloudflare Worker)
 //
 // - Anotação, link, foto, arquivo ou áudio  → base "📥 Caixa de entrada"
-// - "pagar luz 150 dia 10" / "receber reembolso 300 dia 15" → item na página "Finanças <ano>", no mês certo
-// - "paguei luz" / "recebi reembolso"  → marca o item como feito
+// - "pagar luz 150 dia 10" / "receber reembolso 300 dia 15" → linha na base "Lançamentos <ano>"
+// - "paguei luz" / "recebi reembolso"  → marca "Pago" no lançamento
 // - "contas" → lista o que ainda falta no mês
 //
 // Variáveis (Cloudflare → Worker → Settings → Variables and Secrets):
 //   TELEGRAM_TOKEN  (segredo) token do @BotFather
 //   NOTION_TOKEN    (segredo) token da integração do Notion
 //   CHAT_ID         o número que o robô mostra na primeira mensagem
-// Opcionais: CAIXA_DB_ID, FINANCAS_PAGE_ID, TZ
+// Opcionais: CAIXA_DB_ID, LANCAMENTOS_DB_ID, LANCAMENTOS_ANO, TZ
 
 const PADRAO = {
   CAIXA_DB_ID: "428a6570355c810f8d47eb9a5467421f",
-  FINANCAS_PAGE_ID: "2cea6570355c80eda56fff620288c41a", // Finanças 2026
-  FINANCAS_ANO: 2026,
+  LANCAMENTOS_DB_ID: "42aa6570355c817d92efcbfa56906a49", // Lançamentos 2026 (página "Finanças 2026 (nova)")
+  LANCAMENTOS_ANO: 2026,
   TZ: "America/Sao_Paulo",
 };
 const NOTION_VERSION = "2022-06-28";
@@ -79,8 +79,8 @@ function criarContexto(env) {
   return {
     env,
     caixa: (env.CAIXA_DB_ID || PADRAO.CAIXA_DB_ID).replace(/-/g, ""),
-    financasPadrao: (env.FINANCAS_PAGE_ID || PADRAO.FINANCAS_PAGE_ID).replace(/-/g, ""),
-    financasAno: Number(env.FINANCAS_ANO || PADRAO.FINANCAS_ANO),
+    lancDb: (env.LANCAMENTOS_DB_ID || PADRAO.LANCAMENTOS_DB_ID).replace(/-/g, ""),
+    lancAno: Number(env.LANCAMENTOS_ANO || PADRAO.LANCAMENTOS_ANO),
     tz: env.TZ || PADRAO.TZ,
     hoje: hojeEm(env.TZ || PADRAO.TZ),
   };
@@ -117,14 +117,14 @@ const AJUDA = `Oi! Sou seu robô do Notion 🤖
 
 <b>Anotações</b>: mande qualquer texto, link, foto, PDF ou áudio que eu guardo na 📥 Caixa de entrada.
 
-<b>Contas</b> (vão pra página Finanças, no mês certo):
+<b>Contas</b> (vão pra base Lançamentos, no mês certo):
 • <code>pagar luz 188,37 dia 10</code>
 • <code>pagar zamix 105 dia 10 (picpay)</code>
 • <code>receber salário 3744 dia 15</code>
 
 <b>Dar baixa</b>:
 • <code>paguei luz</code>
-• <code>paguei luz no ifood</code> (o resto vira observação)
+• <code>paguei luz 190 no picpay</code> (acerta o valor e o "Pago com")
 • <code>recebi salário</code>
 
 <b>contas</b>: mostra o que falta este mês.`;
@@ -169,6 +169,7 @@ function lerConta(texto, hoje) {
 
   let obs = "";
   resto = resto.replace(/\(([^)]*)\)/g, (_, o) => ((obs = (obs ? obs + "; " : "") + o.trim()), " "));
+  resto = resto.replace(/~|\baprox\.?(imadamente)?\b/gi, " ");
 
   let data = null;
   const reData = /\b(?:dia|vence|vencimento|venc\.?|em|at[eé]|p\/)\s*(\d{1,2})(?:\s*\/\s*(\d{1,2})(?:\s*\/\s*(\d{2,4}))?)?\b/i;
@@ -213,7 +214,8 @@ function lerConta(texto, hoje) {
   if (!descricao) return null;
   descricao = descricao.charAt(0).toUpperCase() + descricao.slice(1);
   const ifood = /ifood/i.test(texto);
-  return { tipo, descricao, valor, data, obs, ifood };
+  const aprox = /~|aprox/i.test(texto);
+  return { tipo, descricao, valor, data, obs, ifood, aprox };
 }
 
 // "paguei luz no picpay" → { tipo:"pagar", palavras:["luz","no","picpay"], original:[...] }
@@ -251,102 +253,82 @@ async function notion(cx, caminho, metodo = "GET", corpo) {
   }
 }
 
-async function filhos(cx, id) {
+// ---------------------------------------------------------------- base Lançamentos
+
+const APPS = [
+  ["Itaú", /\bitau\b/], ["Nubank", /\bnubank|\bnu\b/], ["PicPay", /\bpicpay\b/], ["iFood", /\bifood\b/],
+  ["Santander", /\bsantander\b/], ["Caixa", /\bcaixa\b/], ["Débito automático", /\bdebito automatico\b/], ["Na fatura do cartão", /\bfatura do cartao\b|\bna fatura\b/],
+];
+const acharApp = (s) => (APPS.find(([, re]) => re.test(norm(s))) || [])[0] || null;
+const nomeMes = (m) => `${dd(m)} ${MESES[m - 1]}`;
+const tituloDe = (p) => ((p.properties["O quê"] || {}).title || []).map((r) => r.plain_text).join("");
+const prop = (p, nome) => p.properties[nome] || {};
+
+const cacheBases = new Map();
+async function baseLancamentos(cx, ano) {
+  if (ano === cx.lancAno) return cx.lancDb;
+  if (cacheBases.has(ano)) return cacheBases.get(ano);
+  let id = null;
+  const r = await notion(cx, "search", "POST", { query: "Lançamentos " + ano, filter: { property: "object", value: "database" }, page_size: 20 });
+  for (const d of r.results) {
+    const titulo = (d.title || []).map((x) => x.plain_text).join("");
+    if (!d.archived && !d.in_trash && norm(titulo) === norm("Lançamentos " + ano)) { id = d.id; break; }
+  }
+  cacheBases.set(ano, id);
+  return id;
+}
+
+async function consultar(cx, db, filtro) {
   const todos = [];
-  let cursor = null;
+  let cursor;
   do {
-    const r = await notion(cx, `blocks/${id}/children?page_size=100` + (cursor ? "&start_cursor=" + cursor : ""));
+    const r = await notion(cx, `databases/${db}/query`, "POST", { filter: filtro, page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) });
     todos.push(...r.results);
     cursor = r.has_more ? r.next_cursor : null;
   } while (cursor);
   return todos;
 }
 
-const textoDe = (b) => ((b[b.type] && b[b.type].rich_text) || []).map((r) => r.plain_text).join("");
-
-const cachePaginas = new Map();
-async function paginaFinancas(cx, ano) {
-  if (cachePaginas.has(ano)) return cachePaginas.get(ano);
-  let id = null;
-  const r = await notion(cx, "search", "POST", { query: "Finanças " + ano, filter: { property: "object", value: "page" }, page_size: 20 });
-  for (const p of r.results) {
-    if (p.archived || p.in_trash) continue;
-    const t = Object.values(p.properties || {}).find((x) => x.type === "title");
-    const titulo = t ? t.title.map((x) => x.plain_text).join("") : "";
-    if (norm(titulo) === norm("Finanças " + ano)) { id = p.id; break; }
-  }
-  if (!id && ano === cx.financasAno) id = cx.financasPadrao;
-  cachePaginas.set(ano, id);
-  return id;
+function linhaDe(p) {
+  let s = tituloDe(p);
+  const v = prop(p, "Valor").number;
+  if (v != null) s += " - " + (prop(p, "Valor aproximado").checkbox ? "~" : "") + dinheiro(v);
+  const d = (prop(p, "Vencimento").date || {}).start;
+  if (d) s += ` - ${d.slice(8, 10)}/${d.slice(5, 7)}`;
+  const app = (prop(p, "Pago com").select || {}).name;
+  if (app) s += ` (${app})`;
+  return s;
 }
-
-// Acha os toggles dos meses (dentro das colunas) da página Finanças.
-async function togglesDosMeses(cx, paginaId) {
-  const achados = [];
-  async function andar(id, prof) {
-    for (const b of await filhos(cx, id)) {
-      if (b.type === "toggle") {
-        const i = MESES.findIndex((m) => norm(m) === norm(textoDe(b)).replace(/[^a-z]/g, ""));
-        if (i >= 0) achados.push({ id: b.id, mes: i + 1, pai: id });
-      } else if ((b.type === "column_list" || b.type === "column") && prof < 3) {
-        await andar(b.id, prof + 1);
-      }
-    }
-  }
-  await andar(paginaId, 0);
-  return achados;
-}
-
-async function toggleDoMes(cx, ano, mes, criar) {
-  const pagina = await paginaFinancas(cx, ano);
-  if (!pagina) return { erro: `Não achei a página "Finanças ${ano}" no Notion. Crie ela (pode duplicar a do ano anterior) dentro da Sala de Controle.` };
-  const meses = await togglesDosMeses(cx, pagina);
-  const t = meses.find((x) => x.mes === mes);
-  if (t) return { id: t.id };
-  if (!criar) return { id: null };
-  const antes = meses.filter((x) => x.mes < mes).pop() || meses[meses.length - 1];
-  const pai = antes ? antes.pai : pagina;
-  const r = await notion(cx, `blocks/${pai}/children`, "PATCH", {
-    children: [{ type: "toggle", toggle: { rich_text: [{ type: "text", text: { content: MESES[mes - 1] }, annotations: { color: "yellow_background" } }] } }],
-    ...(antes ? { after: antes.id } : {}),
-  });
-  return { id: r.results[0].id, criado: true };
-}
-
-// ---------------------------------------------------------------- contas
 
 async function anotarConta(cx, c) {
   const ano = c.data ? c.data.ano : cx.hoje.ano;
   const mes = c.data ? c.data.mes : cx.hoje.mes;
-  const t = await toggleDoMes(cx, ano, mes, true);
-  if (t.erro) return "⚠️ " + esc(t.erro);
+  const db = await baseLancamentos(cx, ano);
+  if (!db) return `⚠️ Não achei a base "Lançamentos ${ano}" no Notion. Quando for montar ${ano}, crie a página de finanças do ano com uma base chamada "Lançamentos ${ano}" (pode duplicar a de ${cx.lancAno}).`;
 
-  let linha = c.descricao;
-  if (c.valor != null && !isNaN(c.valor)) linha += " - " + dinheiro(c.valor);
-  if (c.data) linha += ` - ${dd(c.data.dia)}/${dd(c.data.mes)}`;
-  if (c.obs) linha += ` (${c.obs})`;
-  const cor = c.tipo === "receber" ? "green" : c.ifood ? "red" : "orange";
-
-  const itens = await filhos(cx, t.id);
-  const ultimo = itens.filter((b) => b.type === "to_do").pop();
-  await notion(cx, `blocks/${t.id}/children`, "PATCH", {
-    children: [{ type: "to_do", to_do: { checked: false, rich_text: [{ type: "text", text: { content: linha }, annotations: { color: cor } }] } }],
-    ...(ultimo ? { after: ultimo.id } : {}),
-  });
+  let app = acharApp(c.obs);
+  let descricao = c.descricao;
+  // "luz 150 dia 10 no picpay" → descrição "Luz", Pago com PicPay (só quando vem depois de no/na/pelo/via)
+  const fim = descricao.match(/^(.*\S)\s+(no|na|pelo|pela|via|com)\s+(.+)$/i);
+  if (fim && acharApp(fim[3])) { app = app || acharApp(fim[3]); descricao = fim[1]; }
+  if (c.ifood && !app) app = "iFood";
+  if (c.ifood) descricao = descricao.replace(/\s*\bifood\b\s*/gi, " ").trim() || descricao;
+  const obs = c.obs && acharApp(c.obs) && norm(c.obs).split(" ").length <= 2 ? "" : c.obs;
+  const tipo = c.tipo === "receber" ? "Entrada" : c.ifood || app === "iFood" ? "Saída iFood" : "Saída";
+  const props = {
+    "O quê": { title: rt(descricao) },
+    Tipo: { select: { name: tipo } },
+    "Mês": { select: { name: nomeMes(mes) } },
+    Pago: { checkbox: false },
+  };
+  if (c.valor != null && !isNaN(c.valor)) props.Valor = { number: c.valor };
+  if (c.aprox) props["Valor aproximado"] = { checkbox: true };
+  if (c.data) props.Vencimento = { date: { start: `${c.data.ano}-${dd(c.data.mes)}-${dd(c.data.dia)}` } };
+  if (app) props["Pago com"] = { select: { name: app } };
+  if (obs) props.Obs = { rich_text: rt(obs) };
+  const p = await notion(cx, "pages", "POST", { parent: { database_id: db }, properties: props });
   const emoji = c.tipo === "receber" ? "💰" : "🧾";
-  return `${emoji} Anotei em <b>${MESES[mes - 1]}${ano !== cx.hoje.ano ? " " + ano : ""}</b>:\n${esc(linha)}` + (t.criado ? `\n\n(criei o mês ${MESES[mes - 1]} na página)` : "");
-}
-
-async function itensAbertos(cx, ano, mes) {
-  const t = await toggleDoMes(cx, ano, mes, false);
-  if (!t.id) return [];
-  const lista = [];
-  for (const b of await filhos(cx, t.id)) {
-    if (b.type !== "to_do") continue;
-    if (!b.to_do.checked) lista.push(b);
-    if (b.has_children) for (const f of await filhos(cx, b.id)) if (f.type === "to_do" && !f.to_do.checked) lista.push(f);
-  }
-  return lista;
+  return `${emoji} Anotei em <b>${MESES[mes - 1]}${ano !== cx.hoje.ano ? " " + ano : ""}</b> (${tipo}):\n<a href="${esc(p.url)}">${esc(linhaDe(p))}</a>`;
 }
 
 function mesesVizinhos(h) {
@@ -355,53 +337,67 @@ function mesesVizinhos(h) {
   return [{ ano: h.ano, mes: h.mes }, ant, prox];
 }
 
-// Acha o item que mais combina: tenta todas as palavras, depois vai tirando do fim.
+async function abertosDoMes(cx, ano, mes) {
+  const db = await baseLancamentos(cx, ano);
+  if (!db) return [];
+  const itens = await consultar(cx, db, {
+    and: [
+      { property: "Pago", checkbox: { equals: false } },
+      { property: "Mês", select: { equals: nomeMes(mes) } },
+    ],
+  });
+  return itens.sort((a, b) => ((prop(a, "Vencimento").date || {}).start || "9").localeCompare((prop(b, "Vencimento").date || {}).start || "9"));
+}
+
+// Acha o lançamento que mais combina: tenta todas as palavras, depois vai tirando do fim.
 function combinar(itens, baixa) {
   const pal = baixa.original.map((w) => palavras(w).join(" ")).filter(Boolean);
   for (let n = pal.length; n >= 1; n--) {
     const busca = pal.slice(0, n).join(" ").split(" ");
-    const ok = itens.filter(({ b }) => {
-      const ws = palavras(textoDe(b));
-      return busca.every((p) => ws.some((w) => w === p || (p.length >= 3 && w.startsWith(p))));
+    const ok = itens.filter(({ p }) => {
+      const ws = palavras(tituloDe(p));
+      return busca.every((q) => ws.some((w) => w === q || (q.length >= 3 && w.startsWith(q))));
     });
     if (ok.length) {
-      // prefere a cor certa: verde = receber
-      const certo = ok.find(({ b }) => (corDe(b) === "green") === (baixa.tipo === "receber"));
+      const entrada = ({ p }) => (prop(p, "Tipo").select || {}).name === "Entrada";
+      const certo = ok.find((x) => entrada(x) === (baixa.tipo === "receber"));
       return { item: certo || ok[0], resto: baixa.original.slice(n).join(" ") };
     }
   }
   return null;
 }
-const corDe = (b) => ((b.to_do.rich_text || []).find((r) => r.annotations && r.annotations.color !== "default") || { annotations: {} }).annotations.color;
 
 async function darBaixa(cx, baixa) {
   const todos = [];
   for (const m of mesesVizinhos(cx.hoje)) {
-    for (const b of await itensAbertos(cx, m.ano, m.mes).catch(() => [])) todos.push({ b, ...m });
+    for (const p of await abertosDoMes(cx, m.ano, m.mes).catch(() => [])) todos.push({ p, ...m });
     const achou = combinar(todos, baixa);
     if (achou) return marcar(cx, achou, baixa);
   }
-  const abertos = todos.filter((x) => x.mes === cx.hoje.mes).map((x) => "☐ " + esc(textoDe(x.b))).slice(0, 25);
+  const abertos = todos.filter((x) => x.mes === cx.hoje.mes).map((x) => "☐ " + esc(linhaDe(x.p))).slice(0, 25);
   return `🤔 Não achei "${esc(baixa.original.join(" "))}" nas contas em aberto.` + (abertos.length ? `\n\nEm aberto em ${MESES[cx.hoje.mes - 1]}:\n` + abertos.join("\n") : "");
 }
 
 async function marcar(cx, { item, resto }, baixa) {
-  const b = item.b;
-  const corpo = { to_do: { checked: true } };
-  if (resto) {
-    const rt = (b.to_do.rich_text || []).map((r) => {
-      const o = { type: r.type, annotations: r.annotations };
-      o[r.type] = r.type === "text" ? { content: r.text.content, link: r.text.link } : r[r.type];
-      return o;
-    });
-    const ultimaCor = (rt[rt.length - 1] || {}).annotations;
-    rt.push({ type: "text", text: { content: ` (${resto})` }, annotations: ultimaCor || {} });
-    corpo.to_do.rich_text = rt;
+  const p = item.p;
+  const props = { Pago: { checkbox: true } };
+  let sobra = resto;
+  const app = resto && acharApp(resto);
+  if (app) { props["Pago com"] = { select: { name: app } }; sobra = ""; }
+  const mv = resto && resto.match(/(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)/i);
+  if (mv) {
+    props.Valor = { number: lerValor(mv[1]) };
+    props["Valor aproximado"] = { checkbox: false };
+    sobra = app ? "" : resto.replace(mv[0], "").trim();
   }
-  await notion(cx, `blocks/${b.id}`, "PATCH", corpo);
+  if (sobra) {
+    const antes = (prop(p, "Obs").rich_text || []).map((r) => r.plain_text).join("");
+    props.Obs = { rich_text: rt((antes ? antes + "; " : "") + sobra) };
+  }
+  const novo = await notion(cx, `pages/${p.id}`, "PATCH", { properties: props });
   const verbo = baixa.tipo === "receber" ? "recebido" : "pago";
   const onde = item.mes !== cx.hoje.mes ? ` (em ${MESES[item.mes - 1]})` : "";
-  return `✅ Marquei como ${verbo}${onde}:\n${esc(textoDe(b))}${resto ? " (" + esc(resto) + ")" : ""}`;
+  return `✅ Marquei como ${verbo}${onde}:\n${esc(linhaDe(novo))}${sobra ? "\nObs: " + esc(sobra) : ""}`;
 }
 
 async function listarContas(cx) {
@@ -409,10 +405,11 @@ async function listarContas(cx) {
   const meses = cx.hoje.dia >= 20 ? [atual, proximo] : [atual]; // no fim do mês já mostra o próximo
   const partes = [];
   for (const m of meses) {
-    const itens = await itensAbertos(cx, m.ano, m.mes).catch(() => []);
+    const itens = (await abertosDoMes(cx, m.ano, m.mes).catch(() => [])).filter((p) => (prop(p, "Tipo").select || {}).name !== "Só controle");
     if (!itens.length) { partes.push(`🎉 Nada em aberto em ${MESES[m.mes - 1]}.`); continue; }
-    const pagar = itens.filter((b) => corDe(b) !== "green").map((b) => "☐ " + esc(textoDe(b)));
-    const receber = itens.filter((b) => corDe(b) === "green").map((b) => "☐ " + esc(textoDe(b)));
+    const entrada = (p) => (prop(p, "Tipo").select || {}).name === "Entrada";
+    const pagar = itens.filter((p) => !entrada(p)).map((p) => "☐ " + esc(linhaDe(p)));
+    const receber = itens.filter(entrada).map((p) => "☐ " + esc(linhaDe(p)));
     let s = `<b>Em aberto em ${MESES[m.mes - 1]}</b>`;
     if (pagar.length) s += "\n🧾 A pagar:\n" + pagar.join("\n");
     if (receber.length) s += "\n💰 A receber:\n" + receber.join("\n");
