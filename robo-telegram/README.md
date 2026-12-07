@@ -1,6 +1,10 @@
-# Robô do Telegram → Notion
+# Robô do Notion (atalho de voz no celular e/ou Telegram)
 
-Substitui o "grupo comigo mesma" do WhatsApp: tudo que a Lívia manda pro robô no Telegram vai pro Notion.
+Substitui o "grupo comigo mesma" do WhatsApp. Duas entradas, que podem ser usadas juntas:
+
+- **Atalho de voz no Android** (app HTTP Shortcuts): dita o texto, o atalho faz `POST /anotar` com o cabeçalho
+  `X-Chave` e o texto no corpo, e mostra a resposta. O ditado é limpo antes ("150 reais" → 150, "dia 10 de dezembro" → 10/12).
+- **Robô do Telegram**: texto, link, foto, PDF, áudio.
 
 | Mensagem | O que acontece |
 |---|---|
@@ -26,6 +30,8 @@ Variáveis do Worker (*Settings → Variables and Secrets*):
 - `NOTION_TOKEN` (secret): token de uma integração interna do Notion com permissão de ler, inserir e atualizar,
   conectada à página *Lívia's Sala de Controle*
 - `CHAT_ID`: o número que o robô responde na primeira mensagem
+- `CHAVE` (secret): senha do atalho do celular. Sem ela `/anotar` fica desligado.
+- O Telegram é opcional: só com `NOTION_TOKEN` + `CHAVE` o atalho já funciona.
 - opcionais: `CAIXA_DB_ID`, `LANCAMENTOS_DB_ID`, `LANCAMENTOS_ANO`, `TZ`
 
 Depois de publicar, abrir `https://<worker>.workers.dev/setup` uma vez para ligar o webhook.

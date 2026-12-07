@@ -9,6 +9,8 @@
 //   TELEGRAM_TOKEN  (segredo) token do @BotFather
 //   NOTION_TOKEN    (segredo) token da integração do Notion
 //   CHAT_ID         o número que o robô mostra na primeira mensagem
+//   CHAVE           (segredo) senha do atalho de voz do celular: POST /anotar com o texto ditado
+// O Telegram é opcional: só com NOTION_TOKEN + CHAVE já funciona o atalho do celular.
 // Opcionais: CAIXA_DB_ID, LANCAMENTOS_DB_ID, LANCAMENTOS_ANO, TZ
 
 const PADRAO = {
@@ -24,8 +26,9 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/setup") return configurar(url, env);
+    if (url.pathname === "/anotar") return anotarPorAtalho(req, url, env);
     if (req.method === "GET") return new Response("Robô no ar ✅ Abra /setup para ligar ao Telegram.", { headers: { "content-type": "text/plain; charset=utf-8" } });
-    if (req.method !== "POST") return new Response("", { status: 405 });
+    if (req.method !== "POST" || !env.TELEGRAM_TOKEN) return new Response("", { status: 405 });
     if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== (await segredoWebhook(env.TELEGRAM_TOKEN))) {
       return new Response("", { status: 403 });
     }
@@ -50,9 +53,11 @@ async function segredoWebhook(token) {
 
 async function configurar(url, env) {
   const linhas = [];
-  if (!env.TELEGRAM_TOKEN) linhas.push("❌ Falta a variável TELEGRAM_TOKEN.");
-  if (!env.NOTION_TOKEN) linhas.push("❌ Falta a variável NOTION_TOKEN.");
-  if (!linhas.length) {
+  if (!env.NOTION_TOKEN) return texto("❌ Falta a variável NOTION_TOKEN.");
+  const n = await fetch("https://api.notion.com/v1/users/me", { headers: cabecalhoNotion(env) });
+  linhas.push(n.ok ? "✅ Notion ligado." : "❌ Notion recusou o token (confira o NOTION_TOKEN).");
+  linhas.push(env.CHAVE ? `✅ Atalho do celular pronto. Endereço: ${url.origin}/anotar` : "ℹ️ Sem CHAVE: o atalho do celular está desligado.");
+  if (env.TELEGRAM_TOKEN) {
     const r = await telegram(env, "setWebhook", {
       url: url.origin + "/",
       secret_token: await segredoWebhook(env.TELEGRAM_TOKEN),
@@ -68,11 +73,52 @@ async function configurar(url, env) {
     });
     const me = await telegram(env, "getMe", {});
     if (me.ok) linhas.push(`Agora abra https://t.me/${me.result.username} no celular e mande "oi".`);
-    const n = await fetch("https://api.notion.com/v1/users/me", { headers: cabecalhoNotion(env) });
-    linhas.push(n.ok ? "✅ Notion ligado." : "❌ Notion recusou o token (confira o NOTION_TOKEN).");
     linhas.push(env.CHAT_ID ? "✅ CHAT_ID configurado." : "ℹ️ Falta o CHAT_ID: o robô vai te mandar o número quando você falar com ele.");
   }
-  return new Response(linhas.join("\n\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
+  return texto(linhas.join("\n\n"));
+}
+
+const texto = (s, status = 200) => new Response(s, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+
+function iguais(a, b) {
+  a = String(a || ""); b = String(b || "");
+  let d = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return d === 0;
+}
+
+// Atalho do celular (HTTP Shortcuts etc.): POST /anotar, cabeçalho X-Chave, corpo = texto ditado.
+async function anotarPorAtalho(req, url, env) {
+  if (!env.CHAVE) return texto("Atalho desligado: falta a variável CHAVE no Cloudflare.", 403);
+  const chave = req.headers.get("X-Chave") || url.searchParams.get("chave");
+  if (!iguais(chave, env.CHAVE)) return texto("Chave errada.", 403);
+  let t = url.searchParams.get("texto") || "";
+  if (req.method === "POST") {
+    const corpo = await req.text();
+    if (/json/i.test(req.headers.get("content-type") || "")) { try { t = JSON.parse(corpo).texto || t; } catch {} }
+    else t = corpo || t;
+  }
+  t = limparDitado(t);
+  if (!t) return texto("Não ouvi nada. Tenta de novo?");
+  try {
+    const html = await processar(criarContexto(env), { text: t, date: Math.floor(Date.now() / 1000) }, t);
+    return texto(html.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
+  } catch (e) {
+    return texto("⚠️ Não consegui salvar: " + String((e && e.message) || e).slice(0, 300), 500);
+  }
+}
+
+// Ajeita o que o ditado do celular escreve: "Pagar luz 150 reais dia 10 de dezembro." → "Pagar luz 150 dia 10/12"
+function limparDitado(t) {
+  t = String(t || "").trim().replace(/[.!]+$/, "").trim();
+  if (!/^\s*(a\s+pagar|pagar|conta|a\s+receber|receber|paguei|pago|quitei|recebi|recebido|caiu)\b/i.test(t)) return t;
+  t = t.replace(/(\d)\s*reais\b/gi, "$1").replace(/\breais\b/gi, "");
+  t = t.replace(/(\d)\s+e\s+(\d{1,2})\s+centavos\b/gi, "$1,$2");
+  t = t.replace(/\b(dia|vence|vencimento|em|at[eé])\s+(\d{1,2})\s+de\s+([a-zç]+)/gi, (m, p, d, mes) => {
+    const i = MESES.findIndex((x) => norm(x) === norm(mes));
+    return i >= 0 ? `${p} ${d}/${i + 1}` : m;
+  });
+  return t.replace(/\s+/g, " ").trim();
 }
 
 function criarContexto(env) {
@@ -98,19 +144,23 @@ async function tratar(update, cx) {
   }
   if (String(chat) !== String(cx.env.CHAT_ID).trim()) return; // robô particular
 
-  const texto = (msg.text || msg.caption || "").trim();
-  const n = norm(texto);
-  const temArquivo = msg.photo || msg.document || msg.voice || msg.audio || msg.video || msg.video_note;
+  const t = (msg.text || msg.caption || "").trim();
+  return responder(cx.env, chat, await processar(cx, msg, t));
+}
 
+// Decide o que fazer com a mensagem e devolve a resposta (HTML simples).
+async function processar(cx, msg, t) {
+  const n = norm(t);
+  const temArquivo = msg.photo || msg.document || msg.voice || msg.audio || msg.video || msg.video_note;
   if (!temArquivo) {
-    if (/^\/?(start|ajuda|help)\b/.test(n) || n === "oi" || n === "ola") return responder(cx.env, chat, AJUDA);
-    if (/^\/?(contas|falta|o que falta)\b/.test(n)) return responder(cx.env, chat, await listarContas(cx));
-    const conta = lerConta(texto, cx.hoje);
-    if (conta) return responder(cx.env, chat, await anotarConta(cx, conta));
-    const baixa = lerBaixa(texto);
-    if (baixa) return responder(cx.env, chat, await darBaixa(cx, baixa));
+    if (/^\/?(start|ajuda|help)\b/.test(n) || n === "oi" || n === "ola") return AJUDA;
+    if (/^\/?(contas|falta|o que falta)\b/.test(n)) return listarContas(cx);
+    const conta = lerConta(t, cx.hoje);
+    if (conta) return anotarConta(cx, conta);
+    const baixa = lerBaixa(t);
+    if (baixa) return darBaixa(cx, baixa);
   }
-  return responder(cx.env, chat, await salvarNaCaixa(cx, msg, texto));
+  return salvarNaCaixa(cx, msg, t);
 }
 
 const AJUDA = `Oi! Sou seu robô do Notion 🤖
@@ -558,4 +608,4 @@ async function responder(env, chat, html) {
 }
 
 // para testes locais (não afeta o robô)
-globalThis.__roboTeste = { lerConta, lerBaixa, lerValor, dinheiro, combinar, palavras, tratar, criarContexto, segredoWebhook };
+globalThis.__roboTeste = { limparDitado,  lerConta, lerBaixa, lerValor, dinheiro, combinar, palavras, tratar, criarContexto, segredoWebhook };
